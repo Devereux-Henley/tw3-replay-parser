@@ -1,8 +1,8 @@
 use std::io::Cursor;
 use std::process::ExitCode;
 
-use rpfm_lib::files::{esf::ESF, Decodeable};
-use serde_json::{json, Value};
+use rpfm_lib::files::{Decodeable, esf::ESF};
+use serde_json::{Value, json};
 
 fn main() -> ExitCode {
     let path = match std::env::args().nth(1) {
@@ -150,7 +150,10 @@ fn as_u8(node: &Value) -> Option<u64> {
     // Unlike U32 and Bool, ESF U8 leaves serialise as a flat number under
     // the "U8" key (`{"U8": 9}`) rather than the optimised `{"value": …}`
     // wrapper. Handle both forms so this stays robust if rpfm_lib changes.
-    node.get("U8").and_then(|v| v.as_u64().or_else(|| v.get("value").and_then(Value::as_u64)))
+    node.get("U8").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.get("value").and_then(Value::as_u64))
+    })
 }
 
 // ----- domain extraction ----------------------------------------------------
@@ -217,7 +220,7 @@ fn extract(tree: &Value) -> Result<Value, String> {
         .collect::<Vec<_>>();
 
     Ok(json!({
-        "schema_version": 2,
+        "schema_version": 3,
         "format": signature,
         "creation_date_unix": creation_date,
         "match_id": match_id,
@@ -241,7 +244,11 @@ fn extract_timestamp(record: &Value) -> Value {
     })
 }
 
-fn extract_alliance(index: usize, setup_alliance: &Value, result_alliance: Option<&Value>) -> Value {
+fn extract_alliance(
+    index: usize,
+    setup_alliance: &Value,
+    result_alliance: Option<&Value>,
+) -> Value {
     let mut setup_armies = Vec::new();
     find_records(setup_alliance, "BATTLE_SETUP_ARMY", &mut setup_armies);
     let mut result_armies = Vec::new();
@@ -265,9 +272,11 @@ fn extract_alliance(index: usize, setup_alliance: &Value, result_alliance: Optio
         .first()
         .and_then(|a| find_record(a, "BATTLE_SETUP_FACTION"))
         .and_then(|fac| {
-            flat_children(fac)
-                .into_iter()
-                .find_map(|c| as_ascii(c).filter(|s| s.starts_with("wh")).map(|s| s.to_string()))
+            flat_children(fac).into_iter().find_map(|c| {
+                as_ascii(c)
+                    .filter(|s| s.starts_with("wh"))
+                    .map(|s| s.to_string())
+            })
         });
 
     json!({
@@ -295,7 +304,11 @@ fn extract_army(index: usize, setup_army: &Value, result_army: Option<&Value>) -
         .iter()
         .map(|u| {
             let kids = flat_children(u);
-            let key = kids.get(3).and_then(|n| as_ascii(n)).unwrap_or("").to_string();
+            let key = kids
+                .get(3)
+                .and_then(|n| as_ascii(n))
+                .unwrap_or("")
+                .to_string();
             // Veteran rank (0-9). Confirmed empirically against an Auto-save
             // replay containing a level-9 Aspiring Champions, a level-1 Chosen
             // DW, and a level-3 Chosen DW — child[15] held 9, 1, 3 in the
@@ -313,16 +326,29 @@ fn extract_army(index: usize, setup_army: &Value, result_army: Option<&Value>) -
             // combinations.
             let cost = kids.get(48).and_then(|n| as_u32(n)).unwrap_or(0);
             let spells = extract_unit_spells(u);
-            json!({ "key": key, "level": level, "cost": cost, "spells": spells })
+            let items = extract_unit_items(u);
+            json!({ "key": key, "level": level, "cost": cost, "spells": spells, "items": items })
         })
         .collect::<Vec<_>>();
 
     let (commander_display, commander_portrait, faction_flag, force_value, is_reinforcement) =
         if let Some(ra) = result_army {
             let kids = flat_children(ra);
-            let name = kids.get(1).and_then(|n| as_utf16(n)).unwrap_or("").to_string();
-            let portrait = kids.get(2).and_then(|n| as_ascii(n)).unwrap_or("").to_string();
-            let flag = kids.get(12).and_then(|n| as_ascii(n)).unwrap_or("").to_string();
+            let name = kids
+                .get(1)
+                .and_then(|n| as_utf16(n))
+                .unwrap_or("")
+                .to_string();
+            let portrait = kids
+                .get(2)
+                .and_then(|n| as_ascii(n))
+                .unwrap_or("")
+                .to_string();
+            let flag = kids
+                .get(12)
+                .and_then(|n| as_ascii(n))
+                .unwrap_or("")
+                .to_string();
             let fv = kids.get(4).and_then(|n| as_u32(n)).unwrap_or(0);
             let reinf = kids.get(27).and_then(|n| as_bool(n)).unwrap_or(false);
             (name, portrait, flag, fv, reinf)
@@ -359,13 +385,54 @@ fn extract_unit_spells(setup_unit: &Value) -> Vec<String> {
         return Vec::new();
     };
     let mut ability_records = Vec::new();
-    find_records(abilities, "BATTLE_SETUP_SPECIAL_ABILITY", &mut ability_records);
+    find_records(
+        abilities,
+        "BATTLE_SETUP_SPECIAL_ABILITY",
+        &mut ability_records,
+    );
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for record in ability_records {
         for child in flat_children(record) {
             if let Some(s) = as_ascii(child)
                 && s.contains("_spell_")
+                && seen.insert(s.to_string())
+            {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Distinct item-granted ability keys equipped on a BATTLE_SETUP_UNIT.
+/// Equipped ancillaries (weapons, talismans, arcane/enchanted items) surface
+/// their granted abilities as Ascii leaves under UNIT_CAPABILITIES >
+/// UNIT_ABILITIES, the same place spells appear. The engine names them
+/// `..._item_passive_<item>`, `..._item_ability_<item>`, or
+/// `..._item_abilities_<item>`; the `_item_abilit` prefix covers the latter
+/// two. Consumers join these against an item's seeded `replay-ability-keys`
+/// to recover which ancillary the unit was carrying. Deduped so an ability
+/// surfacing in multiple slots isn't emitted twice.
+fn extract_unit_items(setup_unit: &Value) -> Vec<String> {
+    let Some(capabilities) = find_record(setup_unit, "UNIT_CAPABILITIES") else {
+        return Vec::new();
+    };
+    let Some(abilities) = find_record(capabilities, "UNIT_ABILITIES") else {
+        return Vec::new();
+    };
+    let mut ability_records = Vec::new();
+    find_records(
+        abilities,
+        "BATTLE_SETUP_SPECIAL_ABILITY",
+        &mut ability_records,
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for record in ability_records {
+        for child in flat_children(record) {
+            if let Some(s) = as_ascii(child)
+                && (s.contains("_item_passive_") || s.contains("_item_abilit"))
                 && seen.insert(s.to_string())
             {
                 out.push(s.to_string());
