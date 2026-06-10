@@ -15,7 +15,7 @@
 
 use std::io::Cursor;
 
-use rpfm_lib::files::{esf::ESF, Decodeable};
+use rpfm_lib::files::{Decodeable, esf::ESF};
 use serde_json::Value;
 
 fn main() -> Result<(), String> {
@@ -30,9 +30,7 @@ fn main() -> Result<(), String> {
     let mut units = Vec::new();
     find_records(&tree, "BATTLE_SETUP_UNIT", &mut units);
 
-    let target_index: Option<usize> = std::env::args()
-        .nth(2)
-        .and_then(|s| s.parse().ok());
+    let target_index: Option<usize> = std::env::args().nth(2).and_then(|s| s.parse().ok());
 
     // Diagnostic: count units under BATTLE_SETUP vs BATTLE_RESULTS so we can
     // tell whether the parser's setup-only walk is missing some.
@@ -60,8 +58,12 @@ fn main() -> Result<(), String> {
     println!("found {} BATTLE_SETUP_UNIT records", units.len());
     for (i, u) in units.iter().enumerate() {
         if let Some(t) = target_index {
-            if i != t { continue; }
-        } else if i >= 20 { break; }
+            if i != t {
+                continue;
+            }
+        } else if i >= 20 {
+            break;
+        }
 
         println!("=== BATTLE_SETUP_UNIT [#{i}] ===");
         for (idx, child) in flat_children(u).iter().enumerate() {
@@ -86,8 +88,10 @@ fn deep_repr(v: &Value, depth: usize) -> String {
                     for (gi, g) in gs.iter().enumerate() {
                         if let Some(arr) = g.as_array() {
                             for (ci, child) in arr.iter().enumerate() {
-                                s.push_str(&format!("{indent}[grp{gi}.{ci:02}] {}\n",
-                                    deep_repr(child, depth + 1)));
+                                s.push_str(&format!(
+                                    "{indent}[grp{gi}.{ci:02}] {}\n",
+                                    deep_repr(child, depth + 1)
+                                ));
                             }
                         }
                     }
@@ -159,4 +163,3 @@ fn flat_children(record: &Value) -> Vec<&Value> {
     }
     out
 }
-
